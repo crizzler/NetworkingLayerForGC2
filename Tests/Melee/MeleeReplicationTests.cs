@@ -930,6 +930,71 @@ namespace Arawn.GameCreator2.Networking.Melee.Tests
                 Is.EqualTo(!hasWeaponState), "An unknown snapshot must not erase the last confirmed pending equip.");
         }
 
+        [TestCase(false, true, true)]   // connected owner
+        [TestCase(true, true, true)]    // host is the parrier
+        [TestCase(true, false, false)]  // host/dedicated copy of a remote parrier
+        [TestCase(false, false, false)] // bystander
+        public void ParryCounter_AppliedRunsOnlyForTheParriersOwner(bool server, bool owner, bool expectRun)
+        {
+            var parrier = CreateSnapshotController(1001, server);
+            parrier.Initialize(server, owner);
+            SetPrivateField(parrier.GetComponent<NetworkCharacter>(), "m_RuntimeIsOwner", owner);
+            var attacker = CreateSnapshotController(2001, server);
+            var endpoint = attacker.gameObject.AddComponent<NetworkActionEndpoint>();
+            SetPrivateField(endpoint, "m_EndpointId", "test.attacker");
+            endpoint.ApplyTransportNetworkIdentity(2001, false, 0, false);
+            var action = AssetDatabase.LoadAssetAtPath<NetworkActionDefinition>(
+                "Assets/Arawn/NetworkingLayerForGC2/Melee/NetworkAction_ParryCounter.asset");
+            Assert.That(action, Is.Not.Null);
+            SetPrivateField(endpoint, "m_Actions", new[] { new NetworkActionBinding(action) });
+            var packet = new NetworkActionBroadcast {
+                ActorNetworkId = 1001, TargetNetworkId = 2001, ActionId = action.ActionId,
+                ActionHash = action.ActionHash, SchemaVersion = action.SchemaVersion, EndpointHash = endpoint.EndpointHash
+            };
+            var select = typeof(InstructionNetworkPlayParryCounter).GetMethod("TryGetLocalParrier",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.That(select, Is.Not.Null);
+            object[] arguments = { NetworkActionExecutionContext.FromBroadcast(in packet, parrier.gameObject, attacker.gameObject), null };
+            Assert.That(select.Invoke(null, arguments), Is.EqualTo(expectRun));
+            if (expectRun) Assert.That(arguments[1], Is.SameAs(parrier));
+            packet.IsSnapshot = true;
+            arguments[0] = NetworkActionExecutionContext.FromBroadcast(in packet, parrier.gameObject, attacker.gameObject);
+            Assert.That(select.Invoke(null, arguments), Is.False, "Late join must not play a counter");
+        }
+
+        [Test]
+        public void ParryCounter_CatalogResolvesOffComboSkillAndReactionOnlyForConfiguredWeapon()
+        {
+            var manager = CreateManager(true, true);
+            var sword = Track(ScriptableObject.CreateInstance<MeleeWeapon>());
+            var other = Track(ScriptableObject.CreateInstance<MeleeWeapon>());
+            var skill = Track(ScriptableObject.CreateInstance<Skill>());
+            skill.name = "QA Standalone Counter";
+            var reaction = Track(ScriptableObject.CreateInstance<TestReaction>());
+            reaction.name = "QA Counter Victim";
+            SetPrivateField(skill, "m_SyncReaction", reaction);
+            int hash = StableHashUtility.GetStableHash(skill.name);
+            Assert.That(NetworkMeleeManager.GetSkillByHash(hash), Is.Null);
+            SetPrivateField(manager, "m_ParryCounters", new[] {
+                new NetworkMeleeParryCounterSet { Weapon = sword, Skills = new[] { null, skill, skill } }
+            });
+            manager.Initialize(true, true);
+            Assert.That(NetworkMeleeManager.GetSkillByHash(hash), Is.SameAs(skill));
+            Assert.That(NetworkMeleeManager.GetReactionByHash(StableHashUtility.GetStableHash(reaction.name)), Is.SameAs(reaction));
+            Assert.That(InvokePrivateResult<Skill>(manager, "PickParryCounterSkill", sword), Is.SameAs(skill));
+            Assert.That(InvokePrivateResult<Skill>(manager, "PickParryCounterSkill", other), Is.Null);
+            var conflict = Track(ScriptableObject.CreateInstance<Skill>());
+            conflict.name = skill.name;
+            NetworkMeleeManager.RegisterSkill(conflict);
+            Assert.That(InvokePrivateResult<Skill>(manager, "FindParryCounterSkill", sword, hash), Is.Null,
+                "Do not validate a different counter asset than hit resolution would use");
+            Assert.That(InvokePrivateResult<Skill>(manager, "PickParryCounterSkill", sword), Is.Null);
+            NetworkMeleeManager.UnregisterSkill(conflict);
+            SetPrivateField(manager, "m_ParryCounters", new NetworkMeleeParryCounterSet[0]);
+            manager.Initialize(true, true);
+            Assert.That(NetworkMeleeManager.GetSkillByHash(hash), Is.Null, "Removing the catalog must not leave a globally playable Skill");
+        }
+
         private NetworkMeleeController CreateSnapshotController(uint actorId, bool isServer)
         {
             GameObject actor = Track(new GameObject("Melee Snapshot Actor"));

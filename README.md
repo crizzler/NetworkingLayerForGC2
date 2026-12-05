@@ -9,6 +9,17 @@ Transport-agnostic, server-authoritative multiplayer support for Game Creator 2.
 
 <img width="880" height="1163" alt="Game Creator 2 Networking Layer" src="https://github.com/user-attachments/assets/53739b39-dbab-4222-9d33-98d0b3c18254" />
 
+## Version 2.5.4: automatic Shield Parry counters
+
+On Fusion and PurrNet, the player who parries can now automatically counter
+the original attacker, even while locked onto someone else. Only the defender's
+owning peer starts the configured Skill; the host and other players see it
+through normal Melee replication. No return attack input is required.
+
+This is opt-in. Follow the [Shield Parry setup](Melee/README.md#automatic-pvp-counter-from-a-shield-parry-response-fusion-and-purrnet)
+on the manager, player prefab, and shield, then rebuild all peers. The existing
+manual Training Riposte and demo installers are unchanged.
+
 ## Version 2.5.3
 
 A server-confirmed parry opens the stock counter window for the connected

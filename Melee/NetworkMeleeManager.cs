@@ -32,7 +32,7 @@ namespace Arawn.GameCreator2.Networking.Melee
     /// </remarks>
     [AddComponentMenu("Game Creator/Network/Melee/Network Melee Manager")]
     [DefaultExecutionOrder(ApplicationManager.EXECUTION_ORDER_DEFAULT - 10)]
-    public class NetworkMeleeManager : NetworkSingleton<NetworkMeleeManager>
+    public partial class NetworkMeleeManager : NetworkSingleton<NetworkMeleeManager>
     {
         // ════════════════════════════════════════════════════════════════════════════════════════
         // CONFIGURATION
@@ -488,7 +488,9 @@ namespace Arawn.GameCreator2.Networking.Melee
         /// <returns>The skill, or <c>null</c> if not registered.</returns>
         public static Skill GetSkillByHash(int hash)
         {
-            return s_SkillRegistry.TryGetValue(hash, out var entry) ? entry.Skill : null;
+            if (s_SkillRegistry.TryGetValue(hash, out var entry)) return entry.Skill;
+            return Instance != null && Instance.m_ParrySkillsByHash.TryGetValue(hash, out Skill counter)
+                ? counter : null;
         }
 
         /// <summary>
@@ -1192,6 +1194,7 @@ namespace Arawn.GameCreator2.Networking.Melee
             m_IsServer = isServer;
             m_IsClient = isClient;
             RebuildHitEffectRegistry();
+            RebuildParryCounterCatalog();
             SecurityIntegration.SetModuleServerContext("Melee", isServer);
             SecurityIntegration.EnsureSecurityManagerInitialized(isServer, () => GetNetworkTimeFunc?.Invoke() ?? Time.time);
             SyncPatchHooks();

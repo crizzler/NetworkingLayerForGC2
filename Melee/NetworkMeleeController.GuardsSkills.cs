@@ -426,6 +426,61 @@ namespace Arawn.GameCreator2.Networking.Melee
         // SKILL EXECUTION NETWORKING
         // ════════════════════════════════════════════════════════════════════════════════════════
 
+        // Hit stop and time scale must not stretch authorization.
+        private const double ParryCounterWindowSeconds = 1d;
+        private ServerParryCounterWindow m_ServerParryCounterWindow;
+        private uint m_ParryLifecycleVersion;
+
+        private struct ServerParryCounterWindow
+        {
+            public NetworkMeleeManager Manager;
+            public uint ActorId;
+            public uint AttackerId;
+            public NetworkMeleeController Attacker;
+            public uint AttackerLifecycleVersion;
+            public MeleeWeapon Weapon;
+            public double ExpiresAt;
+        }
+
+        private bool IsExactEquippedWeapon(MeleeWeapon weapon)
+        {
+            if (weapon == null || m_Character == null) return false;
+            // IsEquipped only tests the asset ID, and Attacks.Weapon can outlive equip.
+            foreach (Weapon equipped in m_Character.Combat.Weapons)
+            {
+                if (ReferenceEquals(equipped.Asset, weapon)) return true;
+            }
+            return false;
+        }
+
+        private bool TryConsumeParryCounter(
+            NetworkMeleeManager manager, NetworkSkillRequest request, MeleeWeapon weapon)
+        {
+            ServerParryCounterWindow window = m_ServerParryCounterWindow;
+            if (window.ActorId == 0 || window.Manager != manager || NetworkMeleeManager.Instance != manager ||
+                !m_IsServer || !isActiveAndEnabled ||
+                NetworkId != window.ActorId || Time.unscaledTimeAsDouble >= window.ExpiresAt ||
+                m_Character.IsDead ||
+                !ReferenceEquals(manager.GetCharacterByNetworkId(window.ActorId), m_NetworkCharacter) ||
+                window.Attacker == null || !window.Attacker.isActiveAndEnabled ||
+                window.Attacker.NetworkId != window.AttackerId ||
+                window.Attacker.m_ParryLifecycleVersion != window.AttackerLifecycleVersion ||
+                window.Attacker.m_Character == null || window.Attacker.m_Character.IsDead ||
+                !ReferenceEquals(manager.GetCharacterByNetworkId(window.AttackerId), window.Attacker.m_NetworkCharacter) ||
+                !IsExactEquippedWeapon(window.Weapon) ||
+                !ReferenceEquals(NetworkMeleeManager.GetMeleeWeaponByHash(window.Weapon.Id.Hash), window.Weapon))
+            {
+                m_ServerParryCounterWindow = default;
+                return false;
+            }
+
+            if (request.ActorNetworkId != window.ActorId || request.TargetNetworkId != window.AttackerId ||
+                !ReferenceEquals(weapon, window.Weapon)) return false;
+
+            m_ServerParryCounterWindow = default;
+            return true;
+        }
+
         /// <summary>
         /// [Server] Process a skill execution request.
         /// </summary>
@@ -447,15 +502,23 @@ namespace Arawn.GameCreator2.Networking.Melee
                 return RejectSkillRequest(request, SkillRejectionReason.CheatSuspected, "ProcessSkillRequest called on non-server controller");
             }
 
-            // Validate weapon is equipped
-            var weapon = GetCurrentMeleeWeapon(request.WeaponHash);
-            if (weapon == null || weapon.Id.Hash != request.WeaponHash)
+            NetworkMeleeManager manager = NetworkMeleeManager.Instance;
+            bool isParryCounter = request.ComboNodeId == ComboTree.NODE_INVALID &&
+                manager != null && manager.IsParryCounterSkill(request.SkillHash);
+            // Check the registry before legacy registration can overwrite a same-ID asset.
+            MeleeWeapon weapon = isParryCounter
+                ? NetworkMeleeManager.GetMeleeWeaponByHash(request.WeaponHash)
+                : GetCurrentMeleeWeapon(request.WeaponHash);
+            if (weapon == null || weapon.Id.Hash != request.WeaponHash ||
+                (isParryCounter && !IsExactEquippedWeapon(weapon)))
             {
                 return RejectSkillRequest(request, SkillRejectionReason.WeaponNotEquipped, "requested weapon hash is not equipped on server copy");
             }
-            RegisterWeaponAndSkills(weapon);
+            if (!isParryCounter) RegisterWeaponAndSkills(weapon);
 
-            Skill skill = NetworkMeleeManager.GetSkillByHash(request.SkillHash);
+            Skill skill = isParryCounter
+                ? manager.FindParryCounterSkill(weapon, request.SkillHash)
+                : NetworkMeleeManager.GetSkillByHash(request.SkillHash);
             if (skill == null)
             {
                 return RejectSkillRequest(request, SkillRejectionReason.SkillNotAvailable, "skill hash is not registered on server");
@@ -484,6 +547,12 @@ namespace Arawn.GameCreator2.Networking.Melee
                         SkillRejectionReason.InvalidComboTransition,
                         $"combo node {request.ComboNodeId} does not resolve to the requested Skill on the equipped weapon");
                 }
+            }
+
+            if (isParryCounter && request.ActionFlags != NetworkMeleeSkillActionFlags.None)
+            {
+                return RejectSkillRequest(request, SkillRejectionReason.InvalidActionContext,
+                    "parry counters cannot carry Free Flow action context");
             }
 
             if (!NetworkFreeFlowCombatAdapter.ValidateSkillRequest(
@@ -517,6 +586,19 @@ namespace Arawn.GameCreator2.Networking.Melee
                     m_IsLocalClient &&
                     request.SkillHash != 0 &&
                     request.SkillHash == m_LastAttackState.SkillHash;
+                // A host's own GC2 entry has already marked it Busy. Only its exact in-flight
+                // operation counts as the existing host replay, not a matching Skill hash alone.
+                if (isParryCounter && !(isHostOwnerReplay && request.CorrelationId != 0 &&
+                    request.CorrelationId == ResolveLocalAttackCorrelationId(
+                        request.SkillHash, request.WeaponHash, request.ComboNodeId) &&
+                    m_PendingSkillRequests.TryGetValue(GetPendingKey(request.ActorNetworkId, request.CorrelationId),
+                        out PendingSkillRequest localRequest) &&
+                    localRequest.Request.TargetNetworkId == request.TargetNetworkId))
+                {
+                    return RejectSkillRequest(request, SkillRejectionReason.CharacterBusy,
+                        $"character busy during parry counter phase={phase}");
+                }
+
                 bool isApprovedComboContinuation = IsAuthorizedServerComboContinuation(
                     request,
                     weapon,
@@ -584,6 +666,12 @@ namespace Arawn.GameCreator2.Networking.Melee
                     request,
                     SkillRejectionReason.InvalidActionContext,
                     commitDetails);
+            }
+
+            if (isParryCounter && !TryConsumeParryCounter(manager, request, weapon))
+            {
+                return RejectSkillRequest(request, SkillRejectionReason.InvalidActionContext,
+                    "no fresh server parry for this actor, target and weapon");
             }
 
             if (interruptRemoteOwnerAfterCounterCommit &&
@@ -726,8 +814,9 @@ namespace Arawn.GameCreator2.Networking.Melee
             {
                 if (hadPending && matchesCurrentOperation)
                 {
-                    Skill validatedSkill = NetworkMeleeManager.GetSkillByHash(
-                        pending.Request.SkillHash);
+                    Skill validatedSkill = ResolveNetworkPlaybackSkill(
+                        NetworkMeleeManager.GetMeleeWeaponByHash(pending.Request.WeaponHash),
+                        pending.Request.SkillHash, pending.Request.ComboNodeId);
                     OpenLocalAttackOwnerMotionWindow(
                         validatedSkill,
                         pending.Request.TargetNetworkId,
@@ -841,13 +930,13 @@ namespace Arawn.GameCreator2.Networking.Melee
 
             if (broadcast.CharacterNetworkId == ourNetworkId && m_IsRemoteClient)
             {
-                Skill skill = NetworkMeleeManager.GetSkillByHash(broadcast.SkillHash);
                 MeleeWeapon weapon = NetworkMeleeManager.GetMeleeWeaponByHash(broadcast.WeaponHash);
+                Skill skill = ResolveNetworkPlaybackSkill(weapon, broadcast.SkillHash, broadcast.ComboNodeId);
                 if (skill == null || weapon == null)
                 {
                     RegisterCurrentMeleeAssets();
-                    skill = NetworkMeleeManager.GetSkillByHash(broadcast.SkillHash);
                     weapon = NetworkMeleeManager.GetMeleeWeaponByHash(broadcast.WeaponHash);
+                    skill = ResolveNetworkPlaybackSkill(weapon, broadcast.SkillHash, broadcast.ComboNodeId);
                 }
 
                 if (skill == null || weapon == null || m_MeleeStance == null)
@@ -974,6 +1063,14 @@ namespace Arawn.GameCreator2.Networking.Melee
         public void ReceiveChargeBroadcast(NetworkChargeBroadcast broadcast)
         {
             OnChargeStateChanged?.Invoke(broadcast);
+        }
+
+        private static Skill ResolveNetworkPlaybackSkill(MeleeWeapon weapon, int skillHash, int comboNodeId)
+        {
+            NetworkMeleeManager manager = NetworkMeleeManager.Instance;
+            return comboNodeId == ComboTree.NODE_INVALID && manager != null && manager.IsParryCounterSkill(skillHash)
+                ? manager.FindParryCounterSkill(weapon, skillHash)
+                : NetworkMeleeManager.GetSkillByHash(skillHash);
         }
 
         private void PlayNetworkSkill(MeleeWeapon weapon, Skill skill, uint targetNetworkId)
@@ -1323,11 +1420,9 @@ namespace Arawn.GameCreator2.Networking.Melee
             }
 
             NetworkMeleeManager manager = NetworkMeleeManager.Instance;
-            Character attackerCharacter = manager
-                ?.GetCharacterByNetworkId(request.ActorNetworkId != 0
-                    ? request.ActorNetworkId
-                    : request.AttackerNetworkId)
-                ?.GetComponent<Character>();
+            uint attackerId = request.ActorNetworkId != 0 ? request.ActorNetworkId : request.AttackerNetworkId;
+            NetworkCharacter attackerIdentity = manager?.GetCharacterByNetworkId(attackerId);
+            Character attackerCharacter = attackerIdentity != null ? attackerIdentity.GetComponent<Character>() : null;
             Character targetCharacter = manager
                 ?.GetCharacterByNetworkId(request.TargetNetworkId)
                 ?.GetComponent<Character>();
@@ -1352,6 +1447,18 @@ namespace Arawn.GameCreator2.Networking.Melee
                 return BlockEvaluationResult.NoBlock;
             }
 
+            // Capture the weapon and participants before authored defense callbacks can change them.
+            uint defenderLifecycle = m_ParryLifecycleVersion;
+            NetworkMeleeController attacker = null;
+            MeleeWeapon parryWeapon = null;
+            uint attackerLifecycle = 0;
+            if (manager.HasParryCounterSkills)
+            {
+                attacker = attackerIdentity.GetComponent<NetworkMeleeController>();
+                attackerLifecycle = attacker != null ? attacker.m_ParryLifecycleVersion : 0;
+                parryWeapon = GetCurrentMeleeWeapon();
+                if (!IsExactEquippedWeapon(parryWeapon)) parryWeapon = m_Character.Combat.GetActiveWeapon<MeleeWeapon>();
+            }
             if (!NetworkMeleePatchHooks.TryResolveDefenseDirect(
                     skill,
                     attackerCharacter,
@@ -1389,6 +1496,32 @@ namespace Arawn.GameCreator2.Networking.Melee
                 $"EvaluateBlock authored result={authoredResult} target={targetNetworkId} " +
                 $"skill={skill.name} attackPower={attackPower:F2} " +
                 $"defenseRemaining={currentDefense:F2} blocking={state.IsBlocking}");
+
+            if (authoredResult == BlockType.Parry && m_ParryLifecycleVersion == defenderLifecycle)
+            {
+                m_ServerParryCounterWindow = default;
+                if (m_IsServer && isActiveAndEnabled && !targetCharacter.IsDead &&
+                    targetNetworkId != 0 && targetNetworkId == NetworkId && attackerId != 0 &&
+                    attackerId != targetNetworkId && attacker != null && attacker.isActiveAndEnabled &&
+                    attacker.NetworkId == attackerId && attacker.m_ParryLifecycleVersion == attackerLifecycle &&
+                    !attackerCharacter.IsDead && parryWeapon != null && IsExactEquippedWeapon(parryWeapon) &&
+                    ReferenceEquals(NetworkMeleeManager.GetMeleeWeaponByHash(parryWeapon.Id.Hash), parryWeapon) &&
+                    NetworkMeleeManager.Instance == manager &&
+                    ReferenceEquals(manager.GetCharacterByNetworkId(targetNetworkId), m_NetworkCharacter) &&
+                    ReferenceEquals(manager.GetCharacterByNetworkId(attackerId), attackerIdentity))
+                {
+                    m_ServerParryCounterWindow = new ServerParryCounterWindow
+                    {
+                        Manager = manager,
+                        ActorId = targetNetworkId,
+                        AttackerId = attackerId,
+                        Attacker = attacker,
+                        AttackerLifecycleVersion = attackerLifecycle,
+                        Weapon = parryWeapon,
+                        ExpiresAt = Time.unscaledTimeAsDouble + ParryCounterWindowSeconds
+                    };
+                }
+            }
 
             return authoredResult switch
             {

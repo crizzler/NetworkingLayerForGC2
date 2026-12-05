@@ -778,6 +778,58 @@ namespace Arawn.GameCreator2.Networking.Tests
             Assert.That(sent.Revision, Is.Zero);
         }
 
+        [Test]
+        public async Task ParryCounter_AuthorityAppliesRemoteDefenderAgainstOriginalAttackerOnce()
+        {
+            var definition = UnityEditor.AssetDatabase.LoadAssetAtPath<NetworkActionDefinition>(
+                "Assets/Arawn/NetworkingLayerForGC2/Melee/NetworkAction_ParryCounter.asset");
+            Assert.That(definition, Is.Not.Null, "The shared parry action must ship with both transports.");
+            Assert.That(definition.AuthorityPolicy, Is.EqualTo(NetworkActionAuthorityPolicy.AuthorityOnly));
+            Assert.That(definition.EffectKind, Is.EqualTo(NetworkActionEffectKind.TransientEvent));
+            Assert.That(definition.RecipientPolicy, Is.EqualTo(NetworkActionRecipientPolicy.AllClients));
+            Assert.That(definition.Reliable, Is.True);
+            Assert.That(definition.IncludeInLateJoinSnapshot, Is.False);
+            var server = CreateManager(true);
+            var parrier = CreateEndpoint(server, "Remote parrier", 1001, new[] { definition });
+            var attacker = CreateEndpoint(server, "Attacker", 2001, new[] { definition });
+            const uint remoteOwner = 7;
+            SecurityIntegration.RegisterActorOwnership(parrier.NetworkId, remoteOwner);
+            var applied = new List<NetworkActionExecutionContext>();
+            var packets = new List<NetworkActionBroadcast>();
+            server.OnBroadcastAction = packets.Add;
+            NetworkActionEvents.Applied += applied.Add;
+            try
+            {
+                NetworkActionResponse denied = default;
+                server.OnSendActionResponse = (_, value) => denied = value;
+                server.ReceiveActionRequest(new NetworkActionRequest {
+                    RequestId = 1, ActorNetworkId = 1001, CorrelationId = NetworkCorrelation.Compose(1001, 1),
+                    TargetNetworkId = attacker.NetworkId, EndpointHash = attacker.EndpointHash,
+                    ActionHash = definition.ActionHash, ActionId = definition.ActionId,
+                    SchemaVersion = definition.SchemaVersion, Payload = NetworkActionPayload.None, ClientTime = 1f
+                }, remoteOwner);
+                Assert.That(denied.RejectReason, Is.EqualTo(NetworkActionRejectReason.NotAuthorized));
+                Assert.That(packets, Is.Empty);
+                Assert.That(server.RequestAction(1001, attacker, definition, NetworkActionPayload.None), Is.True);
+                await DrainDeferredActionExecution();
+                Assert.That(packets.Count, Is.EqualTo(1));
+                Assert.That(applied.Count, Is.EqualTo(1));
+                Assert.That(applied[0].Actor, Is.SameAs(parrier.gameObject));
+                Assert.That(applied[0].Target, Is.SameAs(attacker.gameObject));
+
+                DestroyTrackedSceneObjects();
+                var client = CreateManager(false);
+                parrier = CreateEndpoint(client, "Client parrier", 1001, new[] { definition });
+                attacker = CreateEndpoint(client, "Client attacker", 2001, new[] { definition });
+                client.ReceiveActionBroadcast(packets[0]);
+                await DrainDeferredActionExecution();
+                Assert.That(applied.Count, Is.EqualTo(2));
+                Assert.That(applied[1].Actor, Is.SameAs(parrier.gameObject));
+                Assert.That(applied[1].Target, Is.SameAs(attacker.gameObject));
+            }
+            finally { NetworkActionEvents.Applied -= applied.Add; }
+        }
+
         private NetworkActionManager CreateManager(bool isServer)
         {
             var gameObject = Track(new GameObject(isServer

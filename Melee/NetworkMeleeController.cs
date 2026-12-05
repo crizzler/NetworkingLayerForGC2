@@ -1027,6 +1027,7 @@ namespace Arawn.GameCreator2.Networking.Melee
         {
             m_Character = GetComponent<Character>();
             m_NetworkCharacter = GetComponent<NetworkCharacter>();
+            if (m_NetworkCharacter != null) m_NetworkCharacter.OnRoleReset += ResetParryCounterState;
 
             if (m_Character != null)
             {
@@ -1045,6 +1046,8 @@ namespace Arawn.GameCreator2.Networking.Melee
 
         private void OnDestroy()
         {
+            ResetParryCounterState();
+            if (m_NetworkCharacter != null) m_NetworkCharacter.OnRoleReset -= ResetParryCounterState;
             m_RemoteWeaponApplyVersion++;
             m_ServerAttackLeases.Clear();
             m_NextServerAttackAcceptVersion = 0;
@@ -1153,6 +1156,7 @@ namespace Arawn.GameCreator2.Networking.Melee
         /// </summary>
         public void Initialize(bool isServer, bool isLocalClient)
         {
+            ResetParryCounterState();
             m_IsServer = isServer;
             m_IsLocalClient = isLocalClient;
             // A server replica is authoritative, not a presentation-only remote client. Treating
@@ -1402,6 +1406,7 @@ namespace Arawn.GameCreator2.Networking.Melee
         {
             if (weapon is not MeleeWeapon) return;
 
+            if (ReferenceEquals(weapon, m_ServerParryCounterWindow.Weapon)) m_ServerParryCounterWindow = default;
             PublishWeaponStateIfChanged(force: true);
         }
 
@@ -1558,6 +1563,65 @@ namespace Arawn.GameCreator2.Networking.Melee
                 BuildSkillInputDebugContext(resolvedState: m_LastAttackState, hasResolvedState: true));
         }
 
+        private sealed class ParryCounterPlay
+        {
+            public MeleeStance Stance;
+            public MeleeWeapon Weapon;
+            public Skill Skill;
+            public GameObject TargetObject;
+            public NetworkCharacter Target;
+            public uint TargetId;
+            public bool Entered;
+        }
+
+        private ParryCounterPlay m_ParryCounterPlay;
+
+        private void OnDisable() => ResetParryCounterState();
+
+        private void ResetParryCounterState()
+        {
+            unchecked { m_ParryLifecycleVersion++; }
+            m_ServerParryCounterWindow = default;
+            m_ParryCounterPlay = null;
+        }
+
+        /// <summary>Plays a configured direct counter on the owner against the supplied attacker.</summary>
+        public void PlayParryCounter(MeleeWeapon weapon, Skill skill, GameObject target)
+        {
+            if (!m_IsLocalClient || !isActiveAndEnabled || m_Character == null ||
+                m_Character.IsDead || m_Character.Busy.IsBusy || skill == null || !IsExactEquippedWeapon(weapon)) return;
+
+            NetworkMeleeManager manager = NetworkMeleeManager.Instance;
+            int hash = StableHashUtility.GetStableHash(skill.name);
+            if (manager == null || !ReferenceEquals(manager.FindParryCounterSkill(weapon, hash), skill)) return;
+            NetworkCharacter identity = target != null ? target.GetComponentInParent<NetworkCharacter>() : null;
+            uint targetId = identity != null ? identity.NetworkId : 0;
+            if (!IsLiveParryCounterTarget(identity, targetId)) return;
+
+            TryGetMeleeStance();
+            var previous = m_ParryCounterPlay;
+            var play = new ParryCounterPlay
+            {
+                Stance = m_MeleeStance, Weapon = weapon, Skill = skill,
+                TargetObject = target, Target = identity, TargetId = targetId
+            };
+            m_ParryCounterPlay = play;
+            try
+            {
+                // GC2 PlaySkill -> Attacks.ToSkill -> Change -> AttackSkill.WhenEnter is synchronous.
+                m_MeleeStance.PlaySkill(weapon, skill, target);
+            }
+            finally
+            {
+                if (ReferenceEquals(m_ParryCounterPlay, play)) m_ParryCounterPlay = previous;
+            }
+        }
+
+        private bool IsLiveParryCounterTarget(NetworkCharacter identity, uint targetId) =>
+            targetId != 0 && identity != null && identity.isActiveAndEnabled && identity != m_NetworkCharacter &&
+            identity.NetworkId == targetId &&
+            ReferenceEquals(NetworkMeleeManager.Instance?.GetCharacterByNetworkId(targetId), identity);
+
         /// <summary>
         /// Called by the persistent GC2 source hook at the exact AttackSkill transition. The
         /// ordinary consumed-input event remains the primary path because it preserves the
@@ -1593,6 +1657,19 @@ namespace Arawn.GameCreator2.Networking.Melee
 
             int skillHash = StableHashUtility.GetStableHash(skill.name);
             int weaponHash = weapon.Id.Hash;
+            uint? parryTargetId = null;
+            ParryCounterPlay play = m_ParryCounterPlay;
+            if (play != null && !play.Entered && comboNodeId == ComboTree.NODE_INVALID &&
+                ReferenceEquals(play.Stance, stance) && ReferenceEquals(play.Weapon, weapon) &&
+                ReferenceEquals(play.Skill, skill))
+            {
+                play.Entered = true;
+                // A matching scope never falls back to Primary, even if the attacker vanished.
+                ClearQueuedSkillInputState();
+                if (!ReferenceEquals(play.TargetObject, stance.Args?.Target) ||
+                    !IsLiveParryCounterTarget(play.Target, play.TargetId)) return;
+                parryTargetId = play.TargetId;
+            }
             NetworkAttackState previousState = m_LastAttackState;
             m_LastAttackState = new NetworkAttackState
             {
@@ -1663,7 +1740,13 @@ namespace Arawn.GameCreator2.Networking.Melee
                     $"(skillHash={skillHash}, weaponHash={weaponHash}, combo={comboNodeId}). " +
                     "Reapply the current Melee source patch and check for legacy stance-event setup.");
             }
-            FlushQueuedSkillInput();
+            if (parryTargetId.HasValue)
+            {
+                // Use the exact identity captured from this native entry, not a later queued
+                // reread of the stance, which can now represent a different action.
+                SendQueuedSkillRequest(weapon, m_LastAttackState, parryTargetId);
+            }
+            else FlushQueuedSkillInput();
         }
 
         private void TryPublishTrustedServerNpcSkill(
@@ -2448,7 +2531,12 @@ namespace Arawn.GameCreator2.Networking.Melee
                 attackState.WeaponHash = weapon.Id.Hash;
             }
 
-            uint targetNetworkId = ResolveSkillRequestTargetNetworkId(attackState);
+            SendQueuedSkillRequest(weapon, attackState);
+        }
+
+        private void SendQueuedSkillRequest(MeleeWeapon weapon, NetworkAttackState attackState, uint? parryTargetId = null)
+        {
+            uint targetNetworkId = parryTargetId ?? ResolveSkillRequestTargetNetworkId(attackState);
 
             ushort requestId = GetNextRequestId();
             var request = new NetworkSkillRequest
@@ -2468,7 +2556,7 @@ namespace Arawn.GameCreator2.Networking.Melee
                 IsChargeRelease = m_QueuedSkillIsChargeRelease,
                 ChargeDuration = m_QueuedSkillChargeDuration
             };
-            NetworkFreeFlowCombatAdapter.DecorateSkillRequest(this, ref request);
+            if (!parryTargetId.HasValue) NetworkFreeFlowCombatAdapter.DecorateSkillRequest(this, ref request);
 
             ulong pendingKey = GetPendingKey(request.ActorNetworkId, request.CorrelationId);
             if (pendingKey == 0)
@@ -2496,7 +2584,7 @@ namespace Arawn.GameCreator2.Networking.Melee
             m_LastRejectedAttackCorrelationId = 0;
             m_LastRejectedAttackTime = float.NegativeInfinity;
 
-            Skill requestedSkill = NetworkMeleeManager.GetSkillByHash(request.SkillHash);
+            Skill requestedSkill = ResolveNetworkPlaybackSkill(weapon, request.SkillHash, request.ComboNodeId);
             OpenLocalAttackOwnerMotionWindow(
                 requestedSkill,
                 request.TargetNetworkId,

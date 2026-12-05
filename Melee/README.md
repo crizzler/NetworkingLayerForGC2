@@ -75,6 +75,50 @@ wounded to 92 HP, their next clean hit deals 7.36 damage. The demo uses
 neutral hit-zone multipliers. A successful parry of the incoming attack
 does not remove HP; the counter must land its own hit.
 
+### Automatic PvP counter from a Shield Parry response (Fusion and PurrNet)
+
+The Training Riposte above is a *manual combo input*. For a shield that should
+start a counter automatically, use the following opt-in setup. No example
+animations, Fusion-specific spawner or custom RPC is required.
+
+1. Enable **Network Actions** and **Melee** for the chosen transport. The scene
+   needs the managers and their matching transport bridges; apply the current
+   GC2 Melee authority patch. Configure the weapon on the Melee bridge normally.
+2. On the scene’s **Network Melee Manager → Automatic Parry Counters**, add
+   the equipped **Weapon** and its **Skills**. Use one Skill for a fixed counter
+   or several for a random choice by the parrier’s owner. Off-combo Skills are
+   supported. Give different Skill and reaction assets unique names; use the
+   same assets on every peer, including dedicated servers. Listing a Skill
+   reserves its *direct* player playback for a confirmed parry against the
+   original attacker; ordinary authored combo nodes keep their existing rules.
+3. On the **root of every selectable player prefab**, add or reuse a **Network
+   Action Endpoint**. Add `Melee/NetworkAction_ParryCounter.asset` to its Actions.
+   Do not replace other bindings. In that binding’s **On Applied** list add
+   **Network → Melee → Play Parry Counter** once. Leave **On Authority Committed**
+   and **On Snapshot Applied** empty for this counter. The new Instruction
+   checks local ownership itself; do not substitute an unconditional Play Skill.
+4. On the weapon’s **Shield → Parry** instruction list add **Request Network
+   Action**: **Actor = Self** (parrier), **Target = Target** (original attacker),
+   **Action = NetworkAction_ParryCounter**, **Wait For Response = off**. Remove
+   any previous counter playback or local Signal that would start it twice. If
+   migrating clef.photos’ rig, remove its old Applied trigger too. Bind the
+   same definition in the shield and every endpoint; do not bind both copies if
+   you already have a project-owned `melee.parry.counter` definition.
+
+Shield response gameplay executes on authority. GC2 **Player** there can be the
+host, not the defender. The reliable transient action carries the two network
+identities; only the owning replica starts the normal Melee skill request. The
+server still checks the equipped weapon and the parry. Other peers replay the
+accepted Skill and its reaction. A late join does not replay a past counter.
+
+**Two-player check:** Let the client parry the host with no attack input from
+the client, then swap roles. On both screens only the defender should counter,
+and the attacker should receive the Skill’s authored reaction. An ordinary
+block must not counter. If just one selectable character fails, check its
+endpoint binding. If all fail, check the Actions bridge, actor/target settings,
+and the manager’s equipped-weapon/Skill list on the authority **and** the owner.
+This setup does not replace Stats formulas or grant damage on parry.
+
 ### Wire your own scene
 
 1. In the **Fusion Scene Setup Wizard** or **PurrNet Scene Setup Wizard**,

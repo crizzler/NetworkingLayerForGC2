@@ -11,7 +11,7 @@ namespace Arawn.GameCreator2.Networking
     [Title("Request Network Action")]
     [Description("Requests an allow-listed, typed Network Action from gameplay authority")]
     [Category("Network/Actions/Request Network Action")]
-    [Parameter("Actor", "Locally owned Network Character making the request")]
+    [Parameter("Actor", "Network Character performing the action. A client must own it; gameplay authority may act for a remote player (for example, Shield Parry: Self).")]
     [Parameter("Target", "Network Action Endpoint that allow-lists the action")]
     [Parameter("Action", "Registered action contract and authority policy")]
     [Parameter("Payload", "Typed payload selected by the action definition")]
